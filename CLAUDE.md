@@ -40,7 +40,7 @@ Each workload defines proportions of operations. The operations are:
 | update | Read then update fields (`update_one`) |
 | insert | Insert a new document (`insert_one`) |
 | scan | Range scan from a start key (`find` with limit) |
-| readmodifywrite | Read, modify in client, write back (read + update) |
+| readmodifywrite | Read, then `update_one` `$set` of one random field (YCSB `writeallfields=false`), or of every field with `--write-all-fields` (YCSB `writeallfields=true`) |
 
 Standard workloads:
 
@@ -76,7 +76,7 @@ python whycsb.py --uri <connection-string> --database <db> --collection <col> \
     --operation-count <O> | --run-seconds <S> \
     [--request-distribution zipfian|uniform|latest] \
     [--record-count <R>] [--field-count 10] [--field-length 100] \
-    [--max-scan-length 100] [--rate-limit <ops/sec>]
+    [--max-scan-length 100] [--rate-limit <ops/sec>] [--write-all-fields]
 ```
 
 ## Key Design Decisions

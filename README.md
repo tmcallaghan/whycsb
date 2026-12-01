@@ -89,6 +89,7 @@ python whycsb.py --uri mongodb://localhost:27017 --database ycsb --collection us
 - `--run-seconds` - Duration in seconds to run
 - `--max-scan-length` - Maximum scan length (default: 100)
 - `--rate-limit` - Target ops/sec across all threads (0 = unlimited)
+- `--write-all-fields` - Make read-modify-write (workload F) `$set` every field, like YCSB's `writeallfields=true`. By default it reads the document and then `$set`s one random field, like YCSB's default `writeallfields=false`
 
 ### Output
 - `--output-file` - CSV file for performance metrics

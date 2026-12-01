@@ -142,6 +142,76 @@ def test_workload_operation_selection():
     print(f"  ✓ Operation selection correct")
 
 
+def test_readmodifywrite_modes():
+    """Test read-modify-write: $set of one random field by default, of every field with write_all_fields"""
+    print("\nTesting read-modify-write modes...")
+    import copy
+    import random
+    from whycsb import prepare_operation, execute_operation, UniformGenerator
+
+    class Result:
+        def __init__(self, matched_count):
+            self.matched_count = matched_count
+
+    class FakeCollection:
+        def __init__(self, docs):
+            self.docs = {d['_id']: d for d in docs}
+            self.calls = []
+
+        def find_one(self, query):
+            self.calls.append('find_one')
+            doc = self.docs.get(query['_id'])
+            return copy.deepcopy(doc) if doc else None
+
+        def update_one(self, query, update):
+            self.calls.append(('update_one', update))
+            doc = self.docs.get(query['_id'])
+            if doc:
+                doc.update(update['$set'])
+            return Result(1 if doc else 0)
+
+        def replace_one(self, query, doc):
+            self.calls.append(('replace_one', doc))
+            self.docs[query['_id']] = copy.deepcopy(doc)
+
+    rng = random.Random(42)
+    original = generate_document(0, field_count=10, field_length=100, rng=rng)
+
+    for write_all_fields in (False, True):
+        col = FakeCollection([copy.deepcopy(original)])
+        ctx = {'field_count': 10, 'field_length': 100, 'insert_order': 'ordered',
+               'max_scan_length': 100, 'write_all_fields': write_all_fields}
+        prep = prepare_operation('readmodifywrite', UniformGenerator(0, 0, seed=1), rng, ctx)
+        assert execute_operation(col, 'readmodifywrite', prep, rng, ctx) is True
+        changed = [f for f in original if col.docs[original['_id']][f] != original[f]]
+        expected = 10 if write_all_fields else 1
+        assert len(prep['values']) == expected, prep['values'].keys()
+        assert col.calls == ['find_one', ('update_one', {'$set': prep['values']})], col.calls
+        assert sorted(changed) == sorted(prep['values']), changed
+        assert len(changed) == expected, changed
+        assert len(col.docs[original['_id']]) == 11
+        print(f"  write_all_fields={write_all_fields}: calls={[c if isinstance(c, str) else c[0] for c in col.calls]}, "
+              f"fields changed={len(changed)}")
+
+    # missing document: NOT_FOUND, no write
+    for write_all_fields in (False, True):
+        col = FakeCollection([])
+        ctx = {'field_count': 10, 'field_length': 100, 'insert_order': 'ordered',
+               'max_scan_length': 100, 'write_all_fields': write_all_fields}
+        prep = prepare_operation('readmodifywrite', UniformGenerator(0, 0, seed=1), rng, ctx)
+        assert execute_operation(col, 'readmodifywrite', prep, rng, ctx) is False
+        assert col.calls == ['find_one'], col.calls
+
+    # single field choice is spread over all fields
+    ctx = {'field_count': 10, 'field_length': 100, 'insert_order': 'ordered',
+           'max_scan_length': 100, 'write_all_fields': False}
+    chosen = Counter(next(iter(prepare_operation('readmodifywrite', UniformGenerator(0, 0, seed=1), rng, ctx)['values']))
+                     for _ in range(10000))
+    assert sorted(chosen) == sorted(f'field{i}' for i in range(10)), chosen
+    assert all(800 < n < 1200 for n in chosen.values()), chosen
+    print(f"  ✓ Read-modify-write modes correct")
+
+
 if __name__ == '__main__':
     print("=" * 60)
     print("whycsb Distribution and Utility Tests")
@@ -153,6 +223,7 @@ if __name__ == '__main__':
     test_key_format()
     test_document_generation()
     test_workload_operation_selection()
+    test_readmodifywrite_modes()
 
     print("\n" + "=" * 60)
     print("✓ All tests passed!")
