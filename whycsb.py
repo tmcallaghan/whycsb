@@ -43,35 +43,34 @@ class UniformGenerator:
         return self.rng.randint(self.min_key, self.max_key)
 
 
+ZIPFIAN_CONSTANT = 0.99
+
+
+def zeta(start, n, theta, initial_sum=0.0):
+    """Sum of 1 / i^theta for i in start+1..n added to initial_sum (YCSB's ZipfianGenerator.zetastatic)"""
+    total = initial_sum
+    for i in range(start + 1, n + 1):
+        total += 1.0 / i ** theta
+    return total
+
+
 class ZipfianGenerator:
-    """Scrambled Zipfian distribution generator (YCSB-compatible)"""
-    ZIPFIAN_CONSTANT = 0.99
+    """Scrambled Zipfian distribution generator (YCSB's ScrambledZipfianGenerator)"""
     ITEM_COUNT = 10000000000
     ZETAN = 26.46902820178302
 
-    def __init__(self, min_key, max_key, seed=None, scrambled=True):
+    def __init__(self, min_key, max_key, seed=None):
         self.min_key = min_key
         self.max_key = max_key
         self.num_items = max_key - min_key + 1
         self.rng = random.Random(seed)
-        self.scrambled = scrambled
 
-        # Generate over 10B-item space when scrambled, actual keyspace otherwise
-        self.gen_items = self.ITEM_COUNT if self.scrambled else self.num_items
-
-        # Calculate zeta values
-        self.theta = self.ZIPFIAN_CONSTANT
+        # Generated over a 10B-item space, then hashed into the keyspace
+        self.theta = ZIPFIAN_CONSTANT
         self.alpha = 1.0 / (1.0 - self.theta)
-        self.zeta2theta = self._zeta(2, self.theta)
+        self.zeta2theta = zeta(0, 2, self.theta)
         self.zetan = self.ZETAN
-        self.eta = (1.0 - pow(2.0 / self.gen_items, 1.0 - self.theta)) / (1.0 - self.zeta2theta / self.zetan)
-
-    def _zeta(self, n, theta):
-        """Calculate zeta value"""
-        sum_val = 0.0
-        for i in range(1, n + 1):
-            sum_val += 1.0 / pow(i, theta)
-        return sum_val
+        self.eta = (1.0 - pow(2.0 / self.ITEM_COUNT, 1.0 - self.theta)) / (1.0 - self.zeta2theta / self.zetan)
 
     def _fnv_hash(self, val):
         """FNV-1a 64-bit hash"""
@@ -95,36 +94,58 @@ class ZipfianGenerator:
         elif uz < 1.0 + pow(0.5, self.theta):
             zipfian_value = 1
         else:
-            zipfian_value = int(self.gen_items * pow(self.eta * u - self.eta + 1, self.alpha))
+            zipfian_value = int(self.ITEM_COUNT * pow(self.eta * u - self.eta + 1, self.alpha))
 
-        # Optionally scramble using FNV hash
-        if self.scrambled:
-            hashed = self._fnv_hash(zipfian_value) % self.num_items
-            return self.min_key + hashed
-        else:
-            # Clamp to valid range
-            if zipfian_value >= self.num_items:
-                zipfian_value = self.num_items - 1
-            return self.min_key + zipfian_value
+        return self.min_key + self._fnv_hash(zipfian_value) % self.num_items
 
 
 class SkewedLatestGenerator:
-    """Latest distribution generator (for workload D)"""
-    def __init__(self, min_key, max_key, seed=None):
-        self.min_key = min_key
+    """Latest distribution generator for workload D (YCSB's SkewedLatestGenerator)
+
+    Returns max_key - z, where z is zipfian over max_key items (0 most likely), so keys
+    1..max_key with max_key (the newest) most popular. As in YCSB, max_key follows
+    acknowledged inserts and zetan grows incrementally with it, while eta keeps the
+    initial item count (YCSB's ZipfianGenerator.nextLong(itemcount)).
+
+    zetan, if given, must be zeta(0, max_key, ZIPFIAN_CONSTANT); passing it avoids
+    recomputing the sum in every worker.
+    """
+    def __init__(self, max_key, seed=None, zetan=None):
         self.max_key = max_key
-        # Use non-scrambled zipfian for latest distribution
-        self.zipfian_gen = ZipfianGenerator(min_key, max_key, seed, scrambled=False)
+        self.rng = random.Random(seed)
+        self.theta = ZIPFIAN_CONSTANT
+        self.alpha = 1.0 / (1.0 - self.theta)
+        self.zeta2theta = zeta(0, 2, self.theta)
+        # YCSB's ZipfianGenerator(lastValue) has lastValue items; at least 1 so the math is defined
+        self.items = max(max_key, 1)
+        self.count_for_zeta = self.items
+        self.zetan = zetan if zetan is not None else zeta(0, self.items, self.theta)
+        self.eta = self._eta()
+
+    def _eta(self):
+        return (1.0 - pow(2.0 / self.items, 1.0 - self.theta)) / (1.0 - self.zeta2theta / self.zetan)
 
     def next(self):
         """Generate key biased toward latest (highest) keys"""
-        zipfian_val = self.zipfian_gen.next()
-        return self.max_key - (zipfian_val - self.min_key)
+        u = self.rng.random()
+        uz = u * self.zetan
+
+        if uz < 1.0:
+            offset = 0
+        elif uz < 1.0 + pow(0.5, self.theta):
+            offset = 1
+        else:
+            offset = int(self.max_key * pow(self.eta * u - self.eta + 1, self.alpha))
+        return self.max_key - offset
 
     def acknowledge_insert(self, key):
-        """Update max_key when new records are inserted"""
+        """Advance max_key to the newest acknowledged key, extending zetan incrementally like YCSB"""
         if key > self.max_key:
             self.max_key = key
+            if key > self.count_for_zeta:
+                self.zetan = zeta(self.count_for_zeta, key, self.theta, self.zetan)
+                self.count_for_zeta = key
+                self.eta = self._eta()
 
 
 # Utility functions
@@ -202,14 +223,14 @@ def format_elapsed(seconds):
     return f'{hours:02d}:{minutes:02d}:{secs:06.3f}'
 
 
-def get_distribution_generator(distribution_type, min_key, max_key, seed=None):
-    """Factory function for distribution generators"""
+def get_distribution_generator(distribution_type, min_key, max_key, seed=None, zetan=None):
+    """Factory function for distribution generators ('latest' only uses max_key and zetan)"""
     if distribution_type == 'uniform':
         return UniformGenerator(min_key, max_key, seed)
     elif distribution_type == 'zipfian':
         return ZipfianGenerator(min_key, max_key, seed)
     elif distribution_type == 'latest':
-        return SkewedLatestGenerator(min_key, max_key, seed)
+        return SkewedLatestGenerator(max_key, seed, zetan)
     else:
         raise ValueError(f'Unknown distribution type: {distribution_type}')
 
@@ -634,10 +655,14 @@ def run_worker(thread_num, perf_queue, app_config, insert_counter, latest_key, a
     # Local stats, shipped to the reporter every PERF_REPORT_INTERVAL_SECONDS
     tracker = new_perf_tracker(perf_queue, app_config['start_time'])
 
-    # Distribution generator ('latest' covers every existing key, newest first)
+    # Distribution generator ('latest' starts at the newest key when the run began, newest first,
+    # and follows inserts from there, like YCSB's SkewedLatestGenerator)
     distribution = workload['distribution']
-    max_key = latest_key.value if distribution == 'latest' else record_count - 1
-    key_gen = get_distribution_generator(distribution, 0, max_key, app_config['seed'] + thread_num)
+    if distribution == 'latest':
+        max_key, zetan = app_config['latest_zeta']
+    else:
+        max_key, zetan = record_count - 1, None
+    key_gen = get_distribution_generator(distribution, 0, max_key, app_config['seed'] + thread_num, zetan)
     track_latest = isinstance(key_gen, SkewedLatestGenerator)
 
     # Rate limiting
@@ -1087,6 +1112,10 @@ def main():
         setup_load(app_config)
     else:
         insert_start = setup_run(app_config)
+        if WORKLOADS[args.workload]['distribution'] == 'latest':
+            # zeta over every existing key, computed once here rather than in every worker
+            latest_start = insert_start - 1
+            app_config['latest_zeta'] = (latest_start, zeta(0, max(latest_start, 1), ZIPFIAN_CONSTANT))
 
     # Create shared queue and processes
     # forkserver: workers are forked from a server process that has already imported whycsb and

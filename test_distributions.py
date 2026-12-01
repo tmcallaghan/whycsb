@@ -50,13 +50,13 @@ def test_zipfian_distribution():
 
 
 def test_latest_distribution():
-    """Test latest (skewed) distribution generator"""
+    """Test latest (skewed) distribution generator against YCSB's SkewedLatestGenerator"""
     print("\nTesting SkewedLatestGenerator...")
-    gen = SkewedLatestGenerator(0, 99, seed=42)
+    gen = SkewedLatestGenerator(99, seed=42)
     samples = [gen.next() for _ in range(10000)]
 
-    # Check all values are in range
-    assert all(0 <= x <= 99 for x in samples), "Values out of range"
+    # Like YCSB: keys 1..max_key (key 0 is never chosen)
+    assert all(1 <= x <= 99 for x in samples), "Values out of range"
 
     # Check skew toward higher keys
     avg_key = sum(samples) / len(samples)
@@ -67,13 +67,33 @@ def test_latest_distribution():
     print(f"  Median key: {median_key} (should be >50)")
     print(f"  High keys (>=80): {high_keys} ({high_keys/len(samples)*100:.1f}%)")
     assert avg_key > 50, "Latest distribution should bias toward high keys"
-    print(f"  ✓ Latest distribution looks good")
 
     # Test acknowledge_insert
     gen.acknowledge_insert(150)
     samples_after = [gen.next() for _ in range(1000)]
     max_after = max(samples_after)
     print(f"  After insert(150), max key: {max_after} (should be ≤150)")
+    assert 99 < max_after <= 150 and min(samples_after) >= 1
+
+    # zetan/eta must match YCSB 0.17.0 (values read from its ZipfianGenerator with
+    # recordcount 5,000,000, then after 250,000 more acknowledged inserts)
+    from whycsb import zeta, ZIPFIAN_CONSTANT
+    gen = SkewedLatestGenerator(4999999, seed=1)
+    assert abs(gen.zetan - 17.254681377372194) < 1e-12, gen.zetan
+    assert abs(gen.eta - 0.15005552687934700) < 1e-14, gen.eta
+    assert gen.zetan == SkewedLatestGenerator(4999999, seed=1, zetan=zeta(0, 4999999, ZIPFIAN_CONSTANT)).zetan
+    gen.acknowledge_insert(5000000)
+    gen.acknowledge_insert(5000010)
+    gen.acknowledge_insert(5251010)
+    assert abs(gen.zetan - 17.311847532386256) < 1e-12, gen.zetan
+    assert abs(gen.eta - 0.15000824508369065) < 1e-14, gen.eta   # eta keeps the initial item count
+
+    # newest key share: 1/zetan = 5.80% at 5M keys (was 3.8% with the 10B-item zetan)
+    gen = SkewedLatestGenerator(4999999, seed=2)
+    newest = sum(gen.next() == 4999999 for _ in range(200000)) / 200000
+    print(f"  Newest key share at 5M keys: {newest*100:.2f}% (YCSB: 5.80%)")
+    assert 0.0565 < newest < 0.0595, newest
+    print(f"  ✓ Latest distribution matches YCSB")
 
 
 def test_key_format():
