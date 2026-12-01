@@ -97,35 +97,68 @@ def test_latest_distribution():
 
 
 def test_key_format():
-    """Test key formatting"""
+    """Test key formatting against YCSB 0.17.0 CoreWorkload.buildKeyName (zeropadding=1)"""
     print("\nTesting key formatting...")
+    from whycsb import key_name, ycsb_hash
     key = format_key(123)
-    assert key == "user0000000000000123", f"Expected 'user0000000000000123', got '{key}'"
+    assert key == "user123", f"Expected 'user123', got '{key}'"
     print(f"  format_key(123) = '{key}'")
+
+    # expected values produced by YCSB's own buildKeyName
+    assert [key_name(n, 'ordered') for n in (0, 1, 123)] == ['user0', 'user1', 'user123']
+    assert [key_name(n, 'hashed') for n in (0, 1, 123)] == \
+        ['user6284781860667377211', 'user8517097267634966620', 'user8170012179481642210']
+    # FNV-1a over the long's 8 bytes, then Math.abs (YCSB Utils.hash)
+    assert ycsb_hash(0) == 6284781860667377211
+    print(f"  key_name(0, 'hashed') = '{key_name(0, 'hashed')}'")
     print(f"  ✓ Key formatting correct")
 
 
 def test_document_generation():
-    """Test document generation"""
+    """Test document generation against YCSB 0.17.0 (RandomByteIterator values, HashMap field order)"""
     print("\nTesting document generation...")
     import random
+    from whycsb import field_names, random_values
     rng = random.Random(42)
 
     doc = generate_document(123, field_count=10, field_length=100, rng=rng)
 
-    # Check structure
-    assert '_id' in doc, "Missing _id field"
-    assert doc['_id'] == "user0000000000000123", f"Wrong _id: {doc['_id']}"
+    # Check structure: YCSB stores fields in its HashMap's order
+    assert list(doc)[0] == '_id' and doc['_id'] == "user123", f"Wrong _id: {doc['_id']}"
     assert len(doc) == 11, f"Expected 11 fields (id + 10), got {len(doc)}"
+    expected_order = ['field1', 'field0', 'field7', 'field6', 'field9', 'field8', 'field3', 'field2', 'field5', 'field4']
+    assert list(doc)[1:] == expected_order, list(doc)
+    assert list(field_names(13)) == ['field11', 'field12', 'field1', 'field0', 'field10', 'field7', 'field6',
+                                     'field9', 'field8', 'field3', 'field2', 'field5', 'field4']
 
-    # Check field names and lengths
-    for i in range(10):
-        field_name = f'field{i}'
-        assert field_name in doc, f"Missing {field_name}"
-        assert len(doc[field_name]) == 100, f"{field_name} wrong length: {len(doc[field_name])}"
+    # values are bytes (BSON binary) in YCSB's byte ranges, by position within each 6-byte chunk
+    for name in expected_order:
+        value = doc[name]
+        assert isinstance(value, bytes) and len(value) == 100, (name, value)
+    values = random_values(2000, 100, rng)
+    for pos, mask in enumerate((31, 63, 95, 31, 63, 95)):
+        seen = {v[i] for v in values for i in range(pos, 100, 6)}
+        assert seen == {32 + (x & mask) for x in range(128)}, (pos, sorted(seen))
+
+    # exact bytes: each 32-bit random word w becomes ' ' + (w & 31), (w >> 5 & 63), (w >> 10 & 95),
+    # (w >> 15 & 31), (w >> 20 & 63), (w >> 25 & 95), the last partial chunk keeping its first bytes
+    class FixedBits:
+        def __init__(self, bits):
+            self.bits = bits
+
+        def getrandbits(self, k):
+            return self.bits & ((1 << k) - 1)
+
+    words = [0x00000000, 0xffffffff, 0x12345678, 0x9abcdef0]
+    bits = sum(w << (48 * i) for i, w in enumerate(words)) | (0xffff << 48)   # junk in unused lane bits
+    def ycsb_bytes(w):
+        return bytes(32 + ((w >> s) & m) for s, m in ((0, 31), (5, 63), (10, 95), (15, 31), (20, 63), (25, 95)))
+    assert random_values(1, 22, FixedBits(bits)) == [b''.join(ycsb_bytes(w) for w in words)[:22]]
+    assert random_values(2, 9, FixedBits(bits)) == [(ycsb_bytes(words[0]) + ycsb_bytes(words[1]))[:9],
+                                                    (ycsb_bytes(words[2]) + ycsb_bytes(words[3]))[:9]]
+    assert ycsb_bytes(0xffffffff) == bytes([63, 95, 127, 63, 95, 127])
 
     print(f"  Document keys: {list(doc.keys())}")
-    print(f"  field0 length: {len(doc['field0'])}")
     print(f"  field0 sample: {doc['field0'][:20]}...")
     print(f"  ✓ Document generation correct")
 

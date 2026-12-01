@@ -55,7 +55,7 @@ Standard workloads:
 
 ### Document schema
 
-Match YCSB's default: 10 fields (`field0`–`field9`), each 100 random bytes, plus a string `_id` key like `"user6284781860667377211"`. Total record size ~1 KB.
+Match YCSB's default exactly: 10 fields (`field0`–`field9`) in YCSB's Java `HashMap` order, each 100 random bytes stored as BSON binary and generated like YCSB's `RandomByteIterator` (bytes 32–127), plus a string `_id` of `user` + the key number with no zero padding (`user123`), or with `--insert-order hashed` + YCSB's `Utils.hash` of it (`"user6284781860667377211"`). Total record size ~1 KB.
 
 ### Key distributions
 

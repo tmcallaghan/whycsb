@@ -78,7 +78,7 @@ python whycsb.py --uri mongodb://localhost:27017 --database ycsb --collection us
 - `--record-count` - Number of records to load or dataset size (default: 1000)
 - `--field-count` - Fields per document (default: 10)
 - `--field-length` - Field length in bytes (default: 100)
-- `--insert-order` - Key order: `ordered` (sequential, default) or `hashed` (FNV-hashed keys spread across the key space, like YCSB's `insertorder=hashed`). Use the same value for `--run` as was used for `--load`; a mismatch is detected and rejected
+- `--insert-order` - Key order: `ordered` (sequential, default) or `hashed` (keys hashed with YCSB's hash so they spread across the key space, YCSB's default `insertorder=hashed`). Use the same value for `--run` as was used for `--load`; a mismatch is detected and rejected
 
 ### Load-Specific
 - `--batch-size` - Batch size for inserts (default: 100)
@@ -98,19 +98,24 @@ python whycsb.py --uri mongodb://localhost:27017 --database ycsb --collection us
 
 ## Document Schema
 
-Documents follow YCSB's standard schema:
+Documents are written exactly as YCSB's MongoDB binding writes them:
 
 ```json
 {
-  "_id": "user0000000000000123",
-  "field0": "random100bytesofdata...",
-  "field1": "random100bytesofdata...",
+  "_id": "user123",
+  "field1": BinData(0, "100 random bytes..."),
+  "field0": BinData(0, "100 random bytes..."),
+  "field7": BinData(0, "..."),
   ...
-  "field9": "random100bytesofdata..."
+  "field4": BinData(0, "...")
 }
 ```
 
-Each document is approximately 1KB with 10 fields of 100 bytes each.
+- `_id` is `user` followed by the key number with no zero padding (YCSB's default `zeropadding=1`). With `--insert-order hashed` the key number is first hashed with YCSB's hash (FNV-1a over its 8 bytes, then the absolute value), e.g. key 0 is `user6284781860667377211`. As in YCSB, keys don't sort in numeric order (`user10` sorts before `user2`), so workload E scans cover the same documents YCSB's would
+- Field values are BSON binary (subtype 0) generated like YCSB's `RandomByteIterator`: printable bytes 32-127 with the same per-byte distribution, so they compress like YCSB's data
+- Fields are stored in the order YCSB's Java `HashMap` produces (`field1, field0, field7, field6, field9, field8, field3, field2, field5, field4` for 10 fields)
+
+Each document is approximately 1KB with 10 fields of 100 bytes each. Collections loaded by whycsb and by YCSB (with the same record count, field settings and insert order) contain the same `_id`s and document layout, so either tool can run workloads against data loaded by the other. Collections loaded by whycsb versions before this format (zero padded `_id`, string values) are detected by `--run` and must be reloaded.
 
 ## Architecture
 
