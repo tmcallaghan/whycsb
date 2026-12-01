@@ -8,12 +8,12 @@ import csv
 import multiprocessing as mp
 import queue
 import random
-import string
 import sys
 import threading
 import time
 import warnings
 import datetime as dt
+import functools
 from fractions import Fraction
 
 import pymongo
@@ -150,61 +150,98 @@ class SkewedLatestGenerator:
 
 # Utility functions
 
-def fnv_hash_64(val):
-    """FNV-1a 64-bit hash for key hashing"""
-    FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325
-    FNV_PRIME_64 = 0x100000001b3
+FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325
+FNV_PRIME_64 = 0x100000001b3
 
+
+def ycsb_hash(key_num):
+    """YCSB's Utils.hash: FNV-1a over the 8 bytes of the long, then Math.abs (Long.MIN_VALUE stays negative)"""
     hash_val = FNV_OFFSET_BASIS_64
-    val_bytes = str(val).encode('utf-8')
-    for byte in val_bytes:
-        hash_val ^= byte
-        hash_val = (hash_val * FNV_PRIME_64) & 0xffffffffffffffff
-    return hash_val
+    for _ in range(8):
+        hash_val = ((hash_val ^ (key_num & 0xff)) * FNV_PRIME_64) & 0xffffffffffffffff
+        key_num >>= 8
+    if hash_val >= 1 << 63:
+        hash_val -= 1 << 64
+    return hash_val if hash_val == -(1 << 63) else abs(hash_val)
 
 
 def format_key(key_num):
-    """Format key as YCSB-style user key"""
-    return f'user{str(key_num).zfill(16)}'
-
-
-# Random alphanumeric strings are built from random bytes in one pass instead of one
-# rng.choice() call per character (~20x faster). Each byte maps to a character; bytes
-# >= 248 (4 * 62) are discarded so every character stays equally likely.
-ALPHANUMERIC = (string.ascii_letters + string.digits).encode()
-ALPHANUMERIC_TABLE = bytes(ALPHANUMERIC[i % len(ALPHANUMERIC)] for i in range(256))
-ALPHANUMERIC_DISCARD = bytes(range(4 * len(ALPHANUMERIC), 256))
-
-
-def random_string(length, rng=None):
-    """Generate random alphanumeric string of specified length"""
-    if rng is None:
-        rng = random
-    if length <= 0:
-        return ''
-    chars = b''
-    while len(chars) < length:
-        need = length - len(chars)
-        # ~3% of bytes are discarded, over-draw a little so a second pass is rare
-        num_bytes = need + need // 16 + 8
-        # getrandbits().to_bytes() is what Random.randbytes() does (randbytes needs Python 3.9+)
-        chars += rng.getrandbits(8 * num_bytes).to_bytes(num_bytes, 'little').translate(
-            ALPHANUMERIC_TABLE, ALPHANUMERIC_DISCARD)
-    return chars[:length].decode('ascii')
+    """Format key as YCSB's default user key (zeropadding=1, so no padding)"""
+    return f'user{key_num}'
 
 
 def key_name(key_num, insert_order='ordered'):
-    """YCSB key for a key number: sequential, or FNV-hashed so inserts spread across the key space"""
+    """YCSB key for a key number: sequential, or hashed (YCSB's insertorder=hashed) so inserts spread across the key space"""
     if insert_order == 'hashed':
-        return format_key(fnv_hash_64(key_num))
+        return format_key(ycsb_hash(key_num))
     return format_key(key_num)
+
+
+# Field values are generated like YCSB's RandomByteIterator: each 32-bit random word w makes 6
+# bytes, ' ' + ((w >> shift) & mask) for the (shift, mask) pairs below, so every byte is 32..127.
+# A value of length bytes takes ceil(length / 6) words and keeps the first length bytes.
+# All words for a call are generated at once: word k sits in the low 32 bits of 48-bit lane k
+# of one big integer, so the masks and shifts below work on every lane in a few big-int operations.
+VALUE_BYTE_FIELDS = ((0, 31), (5, 63), (10, 95), (15, 31), (20, 63), (25, 95))
+
+
+@functools.lru_cache(maxsize=None)
+def value_masks(words):
+    """Lane masks for random_values: (low 32 bits of each lane, ((left shift, byte mask), ...), ' ' in every byte)"""
+    lanes = sum(1 << (48 * k) for k in range(words))
+    byte_parts = tuple((8 * j - shift, lanes * (mask << (8 * j)))
+                       for j, (shift, mask) in enumerate(VALUE_BYTE_FIELDS))
+    return lanes * 0xffffffff, byte_parts, lanes * 0x202020202020
+
+
+def random_values(count, length, rng=None):
+    """count random values of length bytes each, like YCSB's RandomByteIterator (stored as BSON binary)"""
+    if rng is None:
+        rng = random
+    if count <= 0 or length <= 0:
+        return [b''] * max(count, 0)
+    words_per_value = (length + 5) // 6
+    stride = 6 * words_per_value
+    word_mask, byte_parts, spaces = value_masks(count * words_per_value)
+    words = rng.getrandbits(48 * count * words_per_value) & word_mask
+    out = 0
+    for shift, mask in byte_parts:
+        out |= (words << shift) & mask
+    # each byte is at most 95, so adding ' ' never carries into the next byte
+    buf = (out + spaces).to_bytes(stride * count, 'little')
+    return [buf[i * stride:i * stride + length] for i in range(count)]
+
+
+def random_value(length, rng=None):
+    """One random value of length bytes, like YCSB's RandomByteIterator"""
+    return random_values(1, length, rng)[0]
+
+
+@functools.lru_cache(maxsize=None)
+def field_names(field_count):
+    """field0..field<N-1> in the order of YCSB's HashMap, which is the order YCSB documents store them"""
+    def java_string_hash(text):
+        h = 0
+        for ch in text:
+            h = (31 * h + ord(ch)) & 0xffffffff
+        return h
+
+    capacity = 16
+    while field_count > capacity * 3 // 4:
+        capacity *= 2
+
+    def bucket(name):
+        h = java_string_hash(name)
+        return (h ^ (h >> 16)) & (capacity - 1)
+
+    # stable sort: names sharing a bucket keep insertion order, as in a Java HashMap
+    return tuple(sorted((f'field{i}' for i in range(field_count)), key=bucket))
 
 
 def generate_document(key, field_count=10, field_length=100, rng=None, insert_order='ordered'):
     """Generate YCSB-style document"""
     doc = {'_id': key_name(key, insert_order)}
-    for i in range(field_count):
-        doc[f'field{i}'] = random_string(field_length, rng)
+    doc.update(zip(field_names(field_count), random_values(field_count, field_length, rng)))
     return doc
 
 
@@ -570,9 +607,9 @@ def prepare_operation(op_type, key_gen, rng, ctx):
 
     prep = {'key': key_name(key_gen.next(), ctx['insert_order'])}
     if op_type == 'update' or (op_type == 'readmodifywrite' and not ctx['write_all_fields']):
-        prep['values'] = {f'field{rng.randint(0, field_count - 1)}': random_string(field_length, rng)}
+        prep['values'] = {f'field{rng.randint(0, field_count - 1)}': random_value(field_length, rng)}
     elif op_type == 'readmodifywrite':
-        prep['values'] = {f'field{i}': random_string(field_length, rng) for i in range(field_count)}
+        prep['values'] = dict(zip(field_names(field_count), random_values(field_count, field_length, rng)))
     elif op_type == 'scan':
         prep['scan_length'] = rng.randint(1, ctx['max_scan_length'])
     return prep
@@ -951,12 +988,8 @@ def setup_load(app_config):
 
 def find_next_key_num(col, insert_order):
     """First unused key number in the collection (key numbers are allocated densely from 0)"""
-    if insert_order == 'ordered':
-        # zero padded keys sort numerically, so the largest _id is the largest key number
-        doc = col.find_one({'_id': {'$gte': 'user', '$lt': 'user:'}}, projection={'_id': 1}, sort=[('_id', -1)])
-        return int(doc['_id'][4:]) + 1 if doc else 0
-
-    # hashed keys have no useful order: exponential + binary search for the end of the dense range
+    # neither key format sorts numerically (YCSB keys are not zero padded), so use an
+    # exponential + binary search for the end of the dense range
     def exists(key_num):
         return col.find_one({'_id': key_name(key_num, insert_order)}, projection={'_id': 1}) is not None
 
@@ -993,6 +1026,12 @@ def setup_run(app_config):
             col.find_one({'_id': key_name(0, other_order)}, projection={'_id': 1}) is not None):
         client.close()
         sys.exit(f"Collection appears to be loaded with --insert-order {other_order}, rerun with --insert-order {other_order}")
+    if (col.find_one({'_id': key_name(0, insert_order)}, projection={'_id': 1}) is None and
+            col.find_one({}, projection={'_id': 1}) is not None):
+        # e.g. loaded by an older whycsb, which zero padded _id and used a different hash
+        client.close()
+        sys.exit("Collection has documents but no key 0 in either --insert-order format; it was probably "
+                 "loaded by an older whycsb (zero padded _id), reload it with --load --drop-collection")
 
     insert_start = app_config['record_count']
     workload = WORKLOADS[app_config['workload']]
