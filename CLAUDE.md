@@ -61,7 +61,7 @@ Match YCSB's default: 10 fields (`field0`–`field9`), each 100 random bytes, pl
 
 - **zipfian** — most accesses go to a small subset of keys (YCSB default for A/B/C/E/F)
 - **uniform** — all keys equally likely
-- **latest** — newest keys are most popular (workload D)
+- **latest** — newest keys are most popular (workload D); port of YCSB's `SkewedLatestGenerator`: zipfian over the actual key count (zeta computed once in the main process), with zeta extended incrementally as inserts are acknowledged
 
 ## CLI Interface
 

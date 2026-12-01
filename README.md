@@ -123,7 +123,7 @@ Each document is approximately 1KB with 10 fields of 100 bytes each.
 - **Latency measurement**: Only the database call is timed; keys, field values and new documents are generated before the timer starts (matching YCSB's `DBWrapper`)
 - **Errors**: As in YCSB, an operation that raises a driver error, or a read/update/scan/read-modify-write that finds no document, is counted as `<op>-failed` (e.g. `read-failed`) and the worker carries on. Failed operations count toward throughput, have their own rows in the final latency table, and are excluded from the interval percentiles and the `all` row. The first error of each kind per worker is printed to stderr
 - **Rate limiting**: Interval-based token bucket per worker
-- **Key distributions**: Pure Python implementations (no numpy required)
+- **Key distributions**: Pure Python implementations (no numpy required), ported from YCSB: `zipfian` is YCSB's scrambled zipfian, and `latest` is YCSB's skewed-latest generator (zipfian over the existing keys, newest first, growing as inserts complete; the newest key gets about 5.8% of reads at 5M records). For `latest`, the zeta sum over the existing keys is computed once at startup in pure Python, which takes about 0.1 s per million records
 
 ## Example Workflow
 
