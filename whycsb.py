@@ -548,7 +548,7 @@ def prepare_operation(op_type, key_gen, rng, ctx):
                 'doc': generate_document(key_num, field_count, field_length, rng, ctx['insert_order'])}
 
     prep = {'key': key_name(key_gen.next(), ctx['insert_order'])}
-    if op_type == 'update':
+    if op_type == 'update' or (op_type == 'readmodifywrite' and not ctx['write_all_fields']):
         prep['values'] = {f'field{rng.randint(0, field_count - 1)}': random_string(field_length, rng)}
     elif op_type == 'readmodifywrite':
         prep['values'] = {f'field{i}': random_string(field_length, rng) for i in range(field_count)}
@@ -573,9 +573,8 @@ def execute_operation(col, op_type, prep, rng, ctx):
         doc = col.find_one({'_id': prep['key']})
         if doc is None:
             return False
-        doc.update(prep['values'])
-        col.replace_one({'_id': prep['key']}, doc)
-        return True
+        # like YCSB: $set one random field (writeallfields=false) or every field (--write-all-fields)
+        return col.update_one({'_id': prep['key']}, {'$set': prep['values']}).matched_count > 0
 
     if op_type == 'insert':
         while True:
@@ -628,8 +627,8 @@ def run_worker(thread_num, perf_queue, app_config, insert_counter, latest_key, a
     field_length = app_config['field_length']
     insert_order = app_config['insert_order']
     ctx = {'field_count': field_count, 'field_length': field_length, 'insert_order': insert_order,
-           'max_scan_length': app_config['max_scan_length'], 'insert_counter': insert_counter,
-           'latest_key': latest_key, 'ack_window': ack_window}
+           'max_scan_length': app_config['max_scan_length'], 'write_all_fields': app_config['write_all_fields'],
+           'insert_counter': insert_counter, 'latest_key': latest_key, 'ack_window': ack_window}
     errors_seen = set()
 
     # Local stats, shipped to the reporter every PERF_REPORT_INTERVAL_SECONDS
@@ -1014,6 +1013,7 @@ def main():
     parser.add_argument('--run-seconds', type=int, default=0, help='Duration in seconds to run (0 = use --operation-count)')
     parser.add_argument('--max-scan-length', type=int, default=100, help='Maximum scan length for scan operations (default: 100)')
     parser.add_argument('--rate-limit', type=int, default=0, help='Target operations per second across all threads (0 = unlimited)')
+    parser.add_argument('--write-all-fields', action='store_true', help='Read-modify-write $sets every field, like YCSB writeallfields=true (default: $set one random field, like YCSB writeallfields=false)')
 
     # Output parameters
     parser.add_argument('--output-file', type=str, help='CSV file for performance metrics')
@@ -1052,6 +1052,7 @@ def main():
         'run_seconds': args.run_seconds,
         'max_scan_length': args.max_scan_length,
         'rate_limit': args.rate_limit,
+        'write_all_fields': args.write_all_fields,
         'output_file': args.output_file,
         'percentiles': args.percentiles,
         'seed': args.seed,
