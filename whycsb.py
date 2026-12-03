@@ -1044,6 +1044,32 @@ def setup_run(app_config):
     return insert_start
 
 
+def raise_fd_limit(threads):
+    """Raise the soft open-files limit toward the hard limit, as the JVM does at startup.
+
+    The main process holds about 2 descriptors per worker, so a soft limit of 1024 (the systemd
+    default) stops worker creation at about 500 workers with EMFILE.
+    """
+    try:
+        import resource
+    except ImportError:  # Windows: no resource module and no such limit
+        return
+    needed = 3 * threads + 64
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= needed:
+        return
+    # macOS reports an unlimited hard limit but rejects an unlimited soft limit
+    target = hard if hard != resource.RLIM_INFINITY else max(needed, 65536)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ValueError, OSError):
+        target = soft
+    if target < needed:
+        sys.exit(f"Open-files limit is {target:,}, but --threads {threads:,} needs about {needed:,}; "
+                 f"raise it with 'ulimit -n {needed}' (or LimitNOFILE= for a systemd service)")
+    print(f"Raised open-files limit from {soft:,} to {target:,}")
+
+
 # Main function
 
 def main():
@@ -1145,6 +1171,9 @@ def main():
             else:
                 print(f'  config | {thisKey} | {app_config[thisKey]}')
     print(f'---------------------------------------------------------------------------------------')
+
+    # Before setup, so an unraisable limit exits before connecting or dropping the collection
+    raise_fd_limit(args.threads)
 
     # Setup
     if args.load:
