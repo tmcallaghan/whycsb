@@ -89,6 +89,7 @@ python whycsb.py --uri mongodb://localhost:27017 --database ycsb --collection us
 - `--run-seconds` - Duration in seconds to run
 - `--max-scan-length` - Maximum scan length (default: 100)
 - `--rate-limit` - Target ops/sec across all threads (0 = unlimited)
+- `--expected-new-keys` - Keys added to the zipfian keyspace for inserts made during the run, like YCSB's `expectednewkeys`. The default is the same as YCSB's: operation count × insert proportion × 2 (zero for workloads without inserts, and for `--run-seconds` runs). To match a YCSB run of workload E, set it to YCSB's `operationcount` × 0.05 × 2
 - `--write-all-fields` - Make read-modify-write (workload F) `$set` every field, like YCSB's `writeallfields=true`. By default it reads the document and then `$set`s one random field, like YCSB's default `writeallfields=false`
 
 ### Output
@@ -128,7 +129,7 @@ Each document is approximately 1KB with 10 fields of 100 bytes each. Collections
 - **Latency measurement**: Only the database call is timed; keys, field values and new documents are generated before the timer starts (matching YCSB's `DBWrapper`)
 - **Errors**: As in YCSB, an operation that raises a driver error, or a read/update/scan/read-modify-write that finds no document, is counted as `<op>-failed` (e.g. `read-failed`) and the worker carries on. Failed operations count toward throughput, have their own rows in the final latency table, and are excluded from the interval percentiles and the `all` row. The first error of each kind per worker is printed to stderr
 - **Rate limiting**: Interval-based token bucket per worker
-- **Key distributions**: Pure Python implementations (no numpy required), ported from YCSB: `zipfian` is YCSB's scrambled zipfian, and `latest` is YCSB's skewed-latest generator (zipfian over the existing keys, newest first, growing as inserts complete; the newest key gets about 5.8% of reads at 5M records). For `latest`, the zeta sum over the existing keys is computed once at startup in pure Python, which takes about 0.1 s per million records
+- **Key distributions**: Pure Python implementations (no numpy required), ported from YCSB: `zipfian` is YCSB's scrambled zipfian (the same keys are hot as in YCSB; like YCSB it draws over the records plus `--expected-new-keys` plus one, and re-draws keys that are not inserted yet), and `latest` is YCSB's skewed-latest generator (zipfian over the existing keys, newest first, growing as inserts complete; the newest key gets about 5.8% of reads at 5M records). For `latest`, the zeta sum over the existing keys is computed once at startup in pure Python, which takes about 0.1 s per million records
 
 ## Example Workflow
 

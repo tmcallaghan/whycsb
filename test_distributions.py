@@ -48,6 +48,16 @@ def test_zipfian_distribution():
     print(f"  Top 20 keys got: {top_20_sum} accesses ({top_20_sum/len(samples)*100:.1f}%)")
     print(f"  ✓ Zipfian distribution looks good (should be >50%)")
 
+    # keys must match YCSB 0.17.0's ScrambledZipfianGenerator(0, n - 1) for the same uniform draws
+    # (expected values from its inner ZipfianGenerator parameters and Utils.fnvhash64)
+    draws = (0.0, 0.03, 0.05, 0.5, 0.999999)
+    expected = {1000000: [377211, 377211, 966620, 280260, 16089],
+                87000001: [31506080, 31506080, 58298003, 71313444, 85624603]}
+    for n, keys in expected.items():
+        gen = ZipfianGenerator(0, n - 1, seed=1)
+        assert [gen.key_for(u) for u in draws] == keys, (n, [gen.key_for(u) for u in draws])
+    print(f"  ✓ Scrambled zipfian keys match YCSB (hottest of 87,000,001 = {expected[87000001][0]})")
+
 
 def test_latest_distribution():
     """Test latest (skewed) distribution generator against YCSB's SkewedLatestGenerator"""
@@ -94,6 +104,50 @@ def test_latest_distribution():
     print(f"  Newest key share at 5M keys: {newest*100:.2f}% (YCSB: 5.80%)")
     assert 0.0565 < newest < 0.0595, newest
     print(f"  ✓ Latest distribution matches YCSB")
+
+
+def test_zipfian_keyspace():
+    """Zipfian keyspace and re-draws must match YCSB 0.17.0's CoreWorkload"""
+    print("\nTesting zipfian keyspace...")
+    from whycsb import zipfian_max_key, expected_new_keys_for, next_keynum
+
+    # (recordcount, operationcount, insertproportion) -> keychooser max read from YCSB's CoreWorkload
+    cases = {(87000000, 1000, 0.0): 87000000, (5000000, 17443702, 0.05): 6744370,
+             (5000000, 0, 0.05): 5000000, (1000, 333, 0.05): 1033}
+    for (rc, oc, ip), ycsb_max in cases.items():
+        assert zipfian_max_key(rc, expected_new_keys_for(oc, ip)) == ycsb_max, (rc, oc, ip)
+
+    class Shared:  # stands in for multiprocessing.Value
+        def __init__(self, value):
+            self.value = value
+
+    class Scripted:  # key generator returning a fixed sequence
+        def __init__(self, keys):
+            self.keys = iter(keys)
+
+        def next(self):
+            return next(self.keys)
+
+    latest = Shared(9)
+    ctx = {'latest_key': latest, 'known_latest': latest.value}
+    # keys past the newest inserted key are re-drawn
+    assert next_keynum(Scripted([12, 10, 3]), ctx) == 3
+    # the cached latest key is refreshed when a draw lands past it
+    latest.value = 11
+    assert next_keynum(Scripted([12, 11]), ctx) == 11 and ctx['known_latest'] == 11
+
+    # every draw is an inserted key, and draws reach keys inserted during the run
+    gen = ZipfianGenerator(0, zipfian_max_key(1000, expected_new_keys_for(1000, 0.05)), seed=3)
+    latest = Shared(999)
+    ctx = {'latest_key': latest, 'known_latest': latest.value}
+    drawn = []
+    for i in range(20000):
+        if i % 200 == 0:
+            latest.value += 1
+        drawn.append(next_keynum(gen, ctx))
+        assert drawn[-1] <= latest.value
+    assert any(k >= 1000 for k in drawn)
+    print(f"  ✓ Zipfian keyspace matches YCSB (records + expected new keys + 1, re-drawing uninserted keys)")
 
 
 def test_key_format():
@@ -233,7 +287,7 @@ def test_readmodifywrite_modes():
     for write_all_fields in (False, True):
         col = FakeCollection([copy.deepcopy(original)])
         ctx = {'field_count': 10, 'field_length': 100, 'insert_order': 'ordered',
-               'max_scan_length': 100, 'write_all_fields': write_all_fields}
+               'max_scan_length': 100, 'write_all_fields': write_all_fields, 'known_latest': 0}
         prep = prepare_operation('readmodifywrite', UniformGenerator(0, 0, seed=1), rng, ctx)
         assert execute_operation(col, 'readmodifywrite', prep, rng, ctx) is True
         changed = [f for f in original if col.docs[original['_id']][f] != original[f]]
@@ -250,14 +304,14 @@ def test_readmodifywrite_modes():
     for write_all_fields in (False, True):
         col = FakeCollection([])
         ctx = {'field_count': 10, 'field_length': 100, 'insert_order': 'ordered',
-               'max_scan_length': 100, 'write_all_fields': write_all_fields}
+               'max_scan_length': 100, 'write_all_fields': write_all_fields, 'known_latest': 0}
         prep = prepare_operation('readmodifywrite', UniformGenerator(0, 0, seed=1), rng, ctx)
         assert execute_operation(col, 'readmodifywrite', prep, rng, ctx) is False
         assert col.calls == ['find_one'], col.calls
 
     # single field choice is spread over all fields
     ctx = {'field_count': 10, 'field_length': 100, 'insert_order': 'ordered',
-           'max_scan_length': 100, 'write_all_fields': False}
+           'max_scan_length': 100, 'write_all_fields': False, 'known_latest': 0}
     chosen = Counter(next(iter(prepare_operation('readmodifywrite', UniformGenerator(0, 0, seed=1), rng, ctx)['values']))
                      for _ in range(10000))
     assert sorted(chosen) == sorted(f'field{i}' for i in range(10)), chosen
@@ -273,6 +327,7 @@ if __name__ == '__main__':
     test_uniform_distribution()
     test_zipfian_distribution()
     test_latest_distribution()
+    test_zipfian_keyspace()
     test_key_format()
     test_document_generation()
     test_workload_operation_selection()

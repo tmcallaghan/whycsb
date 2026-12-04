@@ -59,7 +59,7 @@ Match YCSB's default exactly: 10 fields (`field0`–`field9`) in YCSB's Java `Ha
 
 ### Key distributions
 
-- **zipfian** — most accesses go to a small subset of keys (YCSB default for A/B/C/E/F)
+- **zipfian** — most accesses go to a small subset of keys (YCSB default for A/B/C/E/F); port of YCSB's `ScrambledZipfianGenerator` (rank hashed with `Utils.fnvhash64`) over YCSB's keyspace of records + expected new keys + 1 (inclusive max), re-drawing keys not yet inserted like `CoreWorkload.nextKeynum`
 - **uniform** — all keys equally likely
 - **latest** — newest keys are most popular (workload D); port of YCSB's `SkewedLatestGenerator`: zipfian over the actual key count (zeta computed once in the main process), with zeta extended incrementally as inserts are acknowledged
 
@@ -76,7 +76,8 @@ python whycsb.py --uri <connection-string> --database <db> --collection <col> \
     --operation-count <O> | --run-seconds <S> \
     [--request-distribution zipfian|uniform|latest] \
     [--record-count <R>] [--field-count 10] [--field-length 100] \
-    [--max-scan-length 100] [--rate-limit <ops/sec>] [--write-all-fields]
+    [--max-scan-length 100] [--rate-limit <ops/sec>] [--write-all-fields] \
+    [--expected-new-keys <K>]
 ```
 
 ## Key Design Decisions
