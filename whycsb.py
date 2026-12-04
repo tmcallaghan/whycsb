@@ -55,8 +55,13 @@ def zeta(start, n, theta, initial_sum=0.0):
 
 
 class ZipfianGenerator:
-    """Scrambled Zipfian distribution generator (YCSB's ScrambledZipfianGenerator)"""
-    ITEM_COUNT = 10000000000
+    """Scrambled Zipfian distribution generator (port of YCSB's ScrambledZipfianGenerator)
+
+    Draws a zipfian rank over YCSB's fixed 10B-item space (its precomputed ZETAN), then
+    maps it into the keyspace with YCSB's Utils.fnvhash64, so the same keys are hot as in YCSB.
+    """
+    # YCSB builds ZipfianGenerator(0, 10000000000), which has max - min + 1 items
+    ITEM_COUNT = 10000000000 + 1
     ZETAN = 26.46902820178302
 
     def __init__(self, min_key, max_key, seed=None):
@@ -65,38 +70,30 @@ class ZipfianGenerator:
         self.num_items = max_key - min_key + 1
         self.rng = random.Random(seed)
 
-        # Generated over a 10B-item space, then hashed into the keyspace
         self.theta = ZIPFIAN_CONSTANT
         self.alpha = 1.0 / (1.0 - self.theta)
         self.zeta2theta = zeta(0, 2, self.theta)
         self.zetan = self.ZETAN
         self.eta = (1.0 - pow(2.0 / self.ITEM_COUNT, 1.0 - self.theta)) / (1.0 - self.zeta2theta / self.zetan)
 
-    def _fnv_hash(self, val):
-        """FNV-1a 64-bit hash"""
-        FNV_OFFSET_BASIS_64 = 0xcbf29ce484222325
-        FNV_PRIME_64 = 0x100000001b3
+    def rank(self, u):
+        """Zipfian rank for a uniform draw u in [0, 1) (YCSB's ZipfianGenerator.nextLong)"""
+        uz = u * self.zetan
+        if uz < 1.0:
+            return 0
+        if uz < 1.0 + pow(0.5, self.theta):
+            return 1
+        return int(self.ITEM_COUNT * pow(self.eta * u - self.eta + 1, self.alpha))
 
-        hash_val = FNV_OFFSET_BASIS_64
-        val_bytes = str(val).encode('utf-8')
-        for byte in val_bytes:
-            hash_val ^= byte
-            hash_val = (hash_val * FNV_PRIME_64) & 0xffffffffffffffff
-        return hash_val
+    def key_for(self, u):
+        """Key for a uniform draw u: min + fnvhash64(rank) % itemcount, with Java's signed remainder"""
+        h = ycsb_hash(self.rank(u))
+        offset = abs(h) % self.num_items
+        return self.min_key + (-offset if h < 0 else offset)
 
     def next(self):
-        """Generate next zipfian value"""
-        u = self.rng.random()
-        uz = u * self.zetan
-
-        if uz < 1.0:
-            zipfian_value = 0
-        elif uz < 1.0 + pow(0.5, self.theta):
-            zipfian_value = 1
-        else:
-            zipfian_value = int(self.ITEM_COUNT * pow(self.eta * u - self.eta + 1, self.alpha))
-
-        return self.min_key + self._fnv_hash(zipfian_value) % self.num_items
+        """Generate next scrambled zipfian key"""
+        return self.key_for(self.rng.random())
 
 
 class SkewedLatestGenerator:
@@ -596,6 +593,33 @@ def acknowledge_insert_key(latest_key, ack_window, key_num):
         latest_key.value = next_key - 1
 
 
+def zipfian_max_key(record_count, expected_new_keys):
+    """Highest key the zipfian chooser can draw: YCSB's ScrambledZipfianGenerator(0, recordcount +
+    expectednewkeys) has an inclusive upper bound, so its keyspace is one key past the loaded records
+    plus room for the expected inserts (keys not yet inserted are re-drawn by next_keynum)"""
+    return record_count + expected_new_keys
+
+
+def expected_new_keys_for(operation_count, insert_proportion):
+    """YCSB's expectednewkeys: (int) (operationcount * insertproportion * 2.0)"""
+    return int(operation_count * insert_proportion * 2.0)
+
+
+def next_keynum(key_gen, ctx):
+    """Draw a key that has been inserted, re-drawing newer keys (YCSB's CoreWorkload.nextKeynum)
+
+    ctx['known_latest'] caches the shared latest_key; it only ever grows, so the shared value
+    (which takes a lock to read) is only re-read when a draw lands past the cached one.
+    """
+    while True:
+        key_num = key_gen.next()
+        if key_num <= ctx['known_latest']:
+            return key_num
+        ctx['known_latest'] = ctx['latest_key'].value
+        if key_num <= ctx['known_latest']:
+            return key_num
+
+
 def prepare_operation(op_type, key_gen, rng, ctx):
     """Build everything an operation needs (keys, values, documents) before its latency timer starts"""
     field_count = ctx['field_count']
@@ -605,7 +629,7 @@ def prepare_operation(op_type, key_gen, rng, ctx):
         return {'key_num': key_num,
                 'doc': generate_document(key_num, field_count, field_length, rng, ctx['insert_order'])}
 
-    prep = {'key': key_name(key_gen.next(), ctx['insert_order'])}
+    prep = {'key': key_name(next_keynum(key_gen, ctx), ctx['insert_order'])}
     if op_type == 'update' or (op_type == 'readmodifywrite' and not ctx['write_all_fields']):
         prep['values'] = {f'field{rng.randint(0, field_count - 1)}': random_value(field_length, rng)}
     elif op_type == 'readmodifywrite':
@@ -686,17 +710,21 @@ def run_worker(thread_num, perf_queue, app_config, insert_counter, latest_key, a
     insert_order = app_config['insert_order']
     ctx = {'field_count': field_count, 'field_length': field_length, 'insert_order': insert_order,
            'max_scan_length': app_config['max_scan_length'], 'write_all_fields': app_config['write_all_fields'],
-           'insert_counter': insert_counter, 'latest_key': latest_key, 'ack_window': ack_window}
+           'insert_counter': insert_counter, 'latest_key': latest_key, 'ack_window': ack_window,
+           'known_latest': latest_key.value}
     errors_seen = set()
 
     # Local stats, shipped to the reporter every PERF_REPORT_INTERVAL_SECONDS
     tracker = new_perf_tracker(perf_queue, app_config['start_time'])
 
-    # Distribution generator ('latest' starts at the newest key when the run began, newest first,
+    # Distribution generator (zipfian draws over YCSB's keyspace of records + expected new keys;
+    # 'latest' starts at the newest key when the run began, newest first,
     # and follows inserts from there, like YCSB's SkewedLatestGenerator)
     distribution = workload['distribution']
     if distribution == 'latest':
         max_key, zetan = app_config['latest_zeta']
+    elif distribution == 'zipfian':
+        max_key, zetan = zipfian_max_key(record_count, app_config['expected_new_keys']), None
     else:
         max_key, zetan = record_count - 1, None
     key_gen = get_distribution_generator(distribution, 0, max_key, app_config['seed'] + thread_num, zetan)
@@ -1103,6 +1131,7 @@ def main():
     parser.add_argument('--run-seconds', type=int, default=0, help='Duration in seconds to run (0 = use --operation-count)')
     parser.add_argument('--max-scan-length', type=int, default=100, help='Maximum scan length for scan operations (default: 100)')
     parser.add_argument('--rate-limit', type=int, default=0, help='Target operations per second across all threads (0 = unlimited)')
+    parser.add_argument('--expected-new-keys', type=int, default=None, help='Keys added to the zipfian keyspace for inserts made during the run, like YCSB\'s expectednewkeys; draws of keys not yet inserted are re-drawn (default: operation count x insert proportion x 2, as YCSB computes it, or 0 with --run-seconds)')
     parser.add_argument('--write-all-fields', action='store_true', help='Read-modify-write $sets every field, like YCSB writeallfields=true (default: $set one random field, like YCSB writeallfields=false)')
 
     # Output parameters
@@ -1125,6 +1154,15 @@ def main():
             parser.error('Must specify either --operation-count or --run-seconds for --run mode')
         if args.operation_count > 0 and args.run_seconds > 0:
             parser.error('Cannot specify both --operation-count and --run-seconds')
+        if args.record_count < 1:
+            parser.error('--record-count must be at least 1 for --run mode')
+        if args.expected_new_keys is not None and args.expected_new_keys < 0:
+            parser.error('--expected-new-keys must be 0 or more')
+        if args.expected_new_keys is None:
+            # like YCSB, only the zipfian key chooser grows with expected inserts
+            workload = WORKLOADS[args.workload]
+            args.expected_new_keys = (expected_new_keys_for(args.operation_count, workload.get('insert', 0.0))
+                                      if workload['distribution'] == 'zipfian' else 0)
 
     # Build config dict
     app_config = {
@@ -1143,6 +1181,7 @@ def main():
         'max_scan_length': args.max_scan_length,
         'rate_limit': args.rate_limit,
         'write_all_fields': args.write_all_fields,
+        'expected_new_keys': args.expected_new_keys,
         'output_file': args.output_file,
         'percentiles': args.percentiles,
         'seed': args.seed,
